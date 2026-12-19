@@ -1,0 +1,261 @@
+---
+title: "Case Cobre LME - 4intelligence"
+author: "Stella Souza"
+date: "2026-12-19"
+output: word_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+
+```
+
+## 1. Pacotes
+
+```{r pacotes}
+library(tidyverse)
+library(readxl)
+library(scales)
+library(writexl)
+```
+
+## 2. Leitura e consolidação da base
+
+```{r leitura-dados}
+zip_path <- "lme_prices (2).zip"
+arquivos <- unzip(zip_path, list = TRUE)$Name
+xlsx_files <- sort(arquivos[grepl("\\.xlsx$", arquivos)])
+
+tmp_dir <- tempfile("lme_raw_")
+unzip(zip_path, files = xlsx_files, exdir = tmp_dir)
+caminhos <- file.path(tmp_dir, xlsx_files)
+
+# Lê a aba Copper (dados começam na linha 7; col 1 = data, col 3 = Cash Seller)
+base_bruta <- tibble()
+
+for (arquivo in caminhos) {
+  dados <- read_excel(
+    path = arquivo,
+    sheet = "Copper",
+    skip = 6
+  )
+
+  tabela_mes <- tibble(
+    date = as.Date(suppressWarnings(as.numeric(dados[[1]])), origin = "1899-12-30"),
+    cash_seller = suppressWarnings(as.numeric(dados[[3]])),
+    arquivo = basename(arquivo)
+  ) |>
+    filter(!is.na(date), !is.na(cash_seller))
+
+  base_bruta <- bind_rows(base_bruta, tabela_mes)
+}
+
+base_bruta <- base_bruta |>
+  arrange(date) |>
+  distinct(date, .keep_all = TRUE)
+```
+
+## 3. Série diária contínua (02/01/2020 a 31/12/2025)
+
+Criar o calendário completo do período. Dias sem pregão (fins de semana e feriados) ficam como NA para preservar a integridade da série temporal.
+
+```{r serie-diaria}
+serie_diaria <- tibble(
+  date = seq.Date(as.Date("2020-01-02"), as.Date("2025-12-31"), by = "day")
+) |>
+  left_join(base_bruta, by = "date")
+
+# Base apenas com dias úteis (sem NA)
+base_limpa <- serie_diaria |>
+  filter(!is.na(cash_seller))
+```
+
+## 4. Perguntas 1 a 4
+
+```{r perguntas-1-a-4}
+# 1. Menor cotação
+menor_cotacao <- base_limpa |>
+  slice_min(cash_seller, n = 1)
+
+# 2. Maior cotação
+maior_cotacao <- base_limpa |>
+  slice_max(cash_seller, n = 1)
+
+# 3. Variação média mensal (média mensal vs. média mensal)
+serie_mensal <- base_limpa |>
+  mutate(ano_mes = floor_date(date, "month")) |>
+  group_by(ano_mes) |>
+  summarise(preco_medio = mean(cash_seller), .groups = "drop") |>
+  arrange(ano_mes) |>
+  mutate(
+    ano = year(ano_mes),
+    var_mensal_pct = (preco_medio / lag(preco_medio) - 1) * 100
+  )
+
+var_media_2020_2024 <- serie_mensal |>
+  filter(ano %in% c(2020, 2024)) |>
+  group_by(ano) |>
+  summarise(var_media_mensal_pct = mean(var_mensal_pct, na.rm = TRUE), .groups = "drop")
+
+# 4. Variação acumulada (02/01/2020 a 31/12/2025)
+preco_inicial <- first(base_limpa$cash_seller)
+preco_final   <- last(base_limpa$cash_seller)
+var_acumulada_pct <- (preco_final / preco_inicial - 1) * 100
+
+menor_cotacao
+maior_cotacao
+var_media_2020_2024
+var_acumulada_pct
+```
+
+## 5. Gráfico — Média mensal dos preços (2020–2025)
+
+```{r grafico-mensal, fig.width=9, fig.height=4.8}
+ggplot(serie_mensal, aes(x = ano_mes, y = preco_medio)) +
+  geom_line(linewidth = 0.9, color = "#1f4e78") +
+  geom_point(size = 1.5, color = "#1f4e78") +
+  scale_x_date(date_breaks = "6 months", date_labels = "%b/%y") +
+  scale_y_continuous(
+    labels = dollar_format(prefix = "US$ ", big.mark = ".", decimal.mark = ",")
+  ) +
+  labs(
+    title = "Cobre LME (Cash Seller): média mensal (2020–2025)",
+    subtitle = "Média simples das cotações diárias com pregão em cada mês",
+    x = NULL,
+    y = "Preço médio (USD/t)"
+  ) +
+  theme_minimal(base_size = 11)
+```
+
+## 6. Gráfico — Fechamento trimestral
+
+```{r grafico-trimestral, fig.width=9, fig.height=4.8}
+serie_trimestral <- base_limpa |>
+  mutate(trimestre = floor_date(date, "quarter")) |>
+  group_by(trimestre) |>
+  slice_max(date, n = 1, with_ties = FALSE) |>
+  ungroup() |>
+  arrange(trimestre) |>
+  mutate(rotulo_tri = paste0("T", quarter(trimestre), "/", format(trimestre, "%y")))
+
+ggplot(serie_trimestral, aes(x = trimestre, y = cash_seller)) +
+  geom_line(linewidth = 0.9, color = "#2b6cb0") +
+  geom_point(size = 2.3, color = "#2b6cb0") +
+  scale_x_date(
+    breaks = serie_trimestral$trimestre[seq(1, nrow(serie_trimestral), by = 2)],
+    labels = serie_trimestral$rotulo_tri[seq(1, nrow(serie_trimestral), by = 2)]
+  ) +
+  scale_y_continuous(
+    labels = dollar_format(prefix = "US$ ", big.mark = ".", decimal.mark = ",")
+  ) +
+  labs(
+    title = "Cobre LME (Cash Seller): fechamento trimestral",
+    subtitle = "Último dia útil com cotação disponível em cada trimestre (2020–2025)",
+    x = NULL,
+    y = "Cotação (USD/t)"
+  ) +
+  theme_minimal(base_size = 11)
+```
+
+## 7. Gráfico — Variação anual (2020–2025)
+
+```{r grafico-anual, fig.width=9, fig.height=4.8}
+fechamento_anual <- base_limpa |>
+  mutate(ano = year(date)) |>
+  group_by(ano) |>
+  summarise(
+    preco_inicio = first(cash_seller),
+    preco_fim = last(cash_seller),
+    .groups = "drop"
+  ) |>
+  arrange(ano) |>
+  mutate(
+    var_anual_pct = if_else(
+      ano == 2020,
+      (preco_fim / preco_inicio - 1) * 100,
+      (preco_fim / lag(preco_fim) - 1) * 100
+    )
+  )
+
+ggplot(fechamento_anual, aes(x = factor(ano), y = var_anual_pct, fill = var_anual_pct >= 0)) +
+  geom_col(width = 0.6, show.legend = FALSE) +
+  geom_hline(yintercept = 0, linewidth = 0.5, color = "gray30") +
+  geom_text(
+    aes(label = sprintf("%+.1f%%", var_anual_pct)),
+    vjust = ifelse(fechamento_anual$var_anual_pct >= 0, -0.5, 1.4),
+    size = 3.5
+  ) +
+  scale_fill_manual(values = c("TRUE" = "#1f4e78", "FALSE" = "#b83a2d")) +
+  scale_y_continuous(expand = expansion(mult = c(0.15, 0.18))) +
+  labs(
+    title = "Cobre LME (Cash Seller): variação anual",
+    subtitle = "2020: vs. 02/01/2020 | 2021–2025: fechamento anual vs. ano anterior",
+    x = NULL,
+    y = "Variação (%)"
+  ) +
+  theme_minimal(base_size = 11)
+```
+
+## 8. Determinantes da trajetória dos preços do cobre (2020–2025)
+
+Entre o início de 2020 e e o fim de 2025, o cobre Cash Seller na LME acumulou alta de 102,81%, saindo da mínima de US$ 4.618/t (23/03/2020) para a máxima de US$ 12.512/t (30/12/2025). A trajetória se divide em três regimes distintos.
+
+Em 2020–2021, após o choque pandêmico inicial, o preço subiu +25,6% em 2020 (média mensal de 2,47%) e +25,2% em 2021. O movimento foi sustentado por juros baixos e estímulos fiscais e monetários na reabertura, somados à recomposição simultânea de estoques e a gargalos logísticos que encareceram o metal disponível à vista.
+
+Entre 2022 e 2024, houve aperto financeiro e consolidação. Em 2022, a alta dos juros globais e a desaceleração imobiliária chinesa encareceram o financiamento e levaram a uma queda de -13,5%. Em 2023 e 2024, porém, as cotações se acomodaram em patamar elevado, com altas de +1,1% e +2,7% (média mensal de 0,61% em 2024).
+
+Em 2025, o avanço de +43,6% marcou uma reprecificação estrutural. A oferta enfrenta projetos de maturação longa, queda gradual de teores e interrupções operacionais, enquanto a demanda ligada a redes elétricas, infraestrutura e transição energética tem baixa elasticidade no curto prazo, exigindo preços mais altos para equilibrar o mercado.
+
+Fontes consultadas:
+- London Metal Exchange (LME), base histórica mensal de preços do cobre (aba Copper, Cash Seller, 2020–2025).
+- FMI, World Economic Outlook (outubro de 2020) e relatório sobre o setor imobiliário chinês (fevereiro de 2024).
+- Federal Reserve, comunicados de política monetária (março de 2022).
+- Banco Mundial, Commodity Markets Outlook (outubro de 2021 e abril de 2025).
+- IEA, Global Critical Minerals Outlook.
+- USGS, Mineral Commodity Summaries 2025 (Copper).
+
+
+## Exportação da planilha consolidada (.xlsx)
+
+```{r exportar-excel}
+resumo_1_a_4 <- tibble(
+  pergunta = c(
+    "1. Menor cotação (USD/t)",
+    "2. Maior cotação (USD/t)",
+    "3. Variação média mensal 2020 (%)",
+    "3. Variação média mensal 2024 (%)",
+    "4. Preço inicial em 02/01/2020 (USD/t)",
+    "4. Preço final em 31/12/2025 (USD/t)",
+    "4. Variação acumulada 2020–2025 (%)"
+  ),
+  valor_numerico = c(
+    menor_cotacao$cash_seller[1],
+    maior_cotacao$cash_seller[1],
+    var_media_2020_2024$var_media_mensal_pct[var_media_2020_2024$ano == 2020],
+    var_media_2020_2024$var_media_mensal_pct[var_media_2020_2024$ano == 2024],
+    preco_inicial,
+    preco_final,
+    var_acumulada_pct
+  ),
+  data_referencia = as.Date(c(
+    menor_cotacao$date[1],
+    maior_cotacao$date[1],
+    NA,
+    NA,
+    first(base_limpa$date),
+    last(base_limpa$date),
+    NA
+  ))
+)
+
+write_xlsx(
+  list(
+    resumo_1_a_4 = resumo_1_a_4,
+    serie_diaria = serie_diaria,
+    serie_mensal = serie_mensal,
+    serie_trimestral = serie_trimestral,
+    fechamento_anual = fechamento_anual
+  ),
+  path = "case_cobre_lme_4intelligence.xlsx"
+)
+```
